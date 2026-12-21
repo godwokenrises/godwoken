@@ -2,6 +2,7 @@ import { blockchain, utils } from "@ckb-lumos/base";
 import { predefined } from "@ckb-lumos/config-manager";
 import { parseAddress } from "@ckb-lumos/helpers";
 import { getBytes, hexlify, verifyMessage } from "ethers";
+import pinnedLegacyDependencies from "../mainnet-legacy-dependencies.json";
 import type {
   BuildRequest,
   Config,
@@ -12,6 +13,8 @@ import type {
 } from "./types";
 export const OMNI =
   "0x9b819793a64463aed77c615d6cb226eea5487ccfc0783043a587254cda2b6f26";
+export const LEGACY_OMNI =
+  "0x9f3aeaf2fc439549cbc870c653374943af96a0658bd6b51be8d8983183e6f52f";
 export const SUDT =
   "0x5e7a36a77e68eecc013dfa2fe6a23f3b6c344b04005808694ae6dd45eea4cfd5";
 function assert(value: unknown, message: string): asserts value {
@@ -134,11 +137,12 @@ export function verifyQuote(
     Config,
     "assets" | "dependencies" | "fee_rate" | "max_fee_shannons"
   >,
+  ownerCodeHash: string = OMNI,
 ) {
   const tx = q.transaction;
   const dest = destination(request.destination);
   const owner: Script = {
-    code_hash: OMNI,
+    code_hash: ownerCodeHash,
     hash_type: "type",
     args: `0x01${request.address.slice(2).toLowerCase()}00`,
   };
@@ -212,7 +216,7 @@ export function verifyQuote(
   };
   q.input_cells.forEach((c, i) => {
     const p = request.inputs[i];
-    const key = `${p.tx_hash}:${p.index}`;
+    const key = `${p.tx_hash.toLowerCase()}:${BigInt(p.index)}`;
     assert(!seen.has(key), "Duplicate input.");
     seen.add(key);
     assert(
@@ -310,6 +314,52 @@ export function verifyQuote(
   );
   return q;
 }
+/**
+ * Strictly validates a Legacy OmniLock v1 -> Standard OmniLock v2 migration:
+ * only the connected ETH key's own standard OmniLock v2 destination is accepted,
+ * partial amounts are rejected, and legacy script dependencies are enforced.
+ */
+export function verifyLegacyMigrationQuote(
+  q: Quote,
+  request: BuildRequest,
+  config: Pick<
+    Config,
+    "assets" | "legacy_dependencies" | "fee_rate" | "max_fee_shannons"
+  >,
+) {
+  assert(
+    config.legacy_dependencies && config.legacy_dependencies.length > 0,
+    "Legacy OmniLock dependencies are unavailable.",
+  );
+  assert(
+    same(config.legacy_dependencies, pinnedLegacyDependencies),
+    "Legacy OmniLock dependencies do not match pinned mainnet dependencies.",
+  );
+  assert(
+    request.amounts === undefined,
+    "Legacy migration transfers the full batch; partial amounts are not supported.",
+  );
+  const expectedDest: Script = {
+    code_hash: OMNI,
+    hash_type: "type",
+    args: `0x01${request.address.slice(2).toLowerCase()}00`,
+  };
+  assert(
+    equalScript(destination(request.destination), expectedDest),
+    "Legacy migration only allows withdrawing to your own standard OmniLock v2 address.",
+  );
+  return verifyQuote(
+    q,
+    request,
+    {
+      assets: config.assets,
+      dependencies: config.legacy_dependencies,
+      fee_rate: config.fee_rate,
+      max_fee_shannons: config.max_fee_shannons,
+    },
+    LEGACY_OMNI,
+  );
+}
 export function verifyWalletSignature(
   message: string,
   signature: string,
@@ -328,7 +378,9 @@ export function transferTokens(q: Quote, config: Pick<Config, "assets">) {
     const output = q.transaction.outputs[i];
     const t = output.type;
     if (!t || !equalScript(output.lock, q.destination_lock)) continue;
-    const asset = config.assets.find((a) => a.type_hash === token(t));
+    const asset = config.assets.find(
+      (a) => a.asset_id !== 1 && a.type_hash === token(t),
+    );
     assert(asset, "Unknown output asset");
     tokens.set(
       asset.asset_id,

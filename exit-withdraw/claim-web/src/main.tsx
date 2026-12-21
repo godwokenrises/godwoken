@@ -12,6 +12,7 @@ import {
   verifyWalletSignature,
 } from "./verify";
 import { withdrawalAmounts } from "./amounts";
+import { LegacyMigration } from "./LegacyMigration";
 import type {
   BuildRequest,
   Config,
@@ -34,23 +35,39 @@ const omni = (eth: string) =>
     { codeHash: OMNI, hashType: "type", args: `0x01${eth.slice(2)}00` },
     { config: predefined.LINA },
   );
+const isLegacyPath = (pathname: string) => /^\/legacy\/?$/i.test(pathname);
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const r = await fetch(`/api/wallet/${path}`, {
     method: body ? "POST" : "GET",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
-  const data = await r.json();
-  if (!r.ok || data.error)
+  let data: Record<string, unknown> | undefined;
+  try {
+    const parsed = await r.json();
+    if (parsed && typeof parsed === "object")
+      data = parsed as Record<string, unknown>;
+  } catch {
+    data = undefined;
+  }
+  if (!r.ok || !data || data.error)
     throw Object.assign(
-      Error(data.error ?? "Request failed. Refresh and try again."),
+      Error(
+        (typeof data?.error === "string" && data.error) ||
+          (r.ok
+            ? "Invalid server response. Refresh and try again."
+            : `Request failed (HTTP ${r.status}). Refresh and try again.`),
+      ),
       {
-        notSubmitted: data.broadcast_attempted === false,
+        notSubmitted: data?.broadcast_attempted === false,
       },
     );
-  return data;
+  return data as T;
 }
 function App() {
+  const [route, setRoute] = useState<"wallet" | "legacy">(() =>
+    isLegacyPath(window.location.pathname) ? "legacy" : "wallet",
+  );
   const [config, setConfig] = useState<WalletConfig>();
   const [wallets, setWallets] = useState<Wallet[]>([]);
   const [wallet, setWallet] = useState<Wallet>();
@@ -95,12 +112,32 @@ function App() {
       .catch((e) => {
         if (alive.current) setError(e.message);
       });
+    const onPop = () => {
+      generation.current++;
+      clearReview();
+      setBusy("");
+      setRoute(isLegacyPath(window.location.pathname) ? "legacy" : "wallet");
+    };
+    window.addEventListener("popstate", onPop);
     return () => {
       alive.current = false;
       generation.current++;
+      window.removeEventListener("popstate", onPop);
       stop();
     };
   }, []);
+  function navigate(next: "wallet" | "legacy") {
+    if (submitting.current) return;
+    if (next !== route) {
+      generation.current++;
+      clearReview();
+      setBusy("");
+    }
+    const path = next === "legacy" ? "/legacy" : "/";
+    if (window.location.pathname !== path)
+      window.history.pushState({}, "", path);
+    setRoute(next);
+  }
   function clearReview() {
     setQuote(undefined);
     setRequest(undefined);
@@ -196,27 +233,39 @@ function App() {
   useEffect(() => {
     if (!tx || !address) return;
     let cancelled = false;
-    const g = generation.current;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const check = async () => {
       try {
         const r = await api<{ status: string | null }>(`transaction/${tx}`);
-        if (cancelled || g !== generation.current) return;
+        if (cancelled || !alive.current) return;
         const status = r.status ?? "status unavailable";
         setTxStatus(status);
-        if (status === "committed") {
-          clearReview();
-          await load(address, g);
+        if (status === "committed" || status === "rejected") {
+          stop();
+          try {
+            if (localStorage.getItem(historyKey(address)) === tx)
+              localStorage.removeItem(historyKey(address));
+          } catch {}
+          if (status === "committed") {
+            clearReview();
+            await load(address, generation.current);
+          }
         }
       } catch {
-        if (!cancelled && g === generation.current)
-          setTxStatus("status unavailable");
+        if (!cancelled && alive.current) setTxStatus("status unavailable");
       }
     };
+    timer = setInterval(() => void check(), 10000);
     void check();
-    const timer = setInterval(() => void check(), 10000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [tx, address, chainVersion]);
   async function connect(w: Wallet) {
@@ -381,9 +430,38 @@ function App() {
   return (
     <>
       <header>
-        <a className="brand" href="/">
+        <a
+          className="brand"
+          href="/"
+          onClick={(e) => {
+            e.preventDefault();
+            navigate("wallet");
+          }}
+        >
           <span className="brand-mark">g</span> Godwoken Refund
         </a>
+        <nav className="header-nav" aria-label="Primary">
+          <a
+            href="/"
+            className={route === "wallet" ? "active" : ""}
+            onClick={(e) => {
+              e.preventDefault();
+              navigate("wallet");
+            }}
+          >
+            Refund Wallet
+          </a>
+          <a
+            href="/legacy"
+            className={route === "legacy" ? "active" : ""}
+            onClick={(e) => {
+              e.preventDefault();
+              navigate("legacy");
+            }}
+          >
+            Legacy v1 Migration
+          </a>
+        </nav>
         <div className="header-right">
           <span className="network">
             <i />
@@ -412,14 +490,6 @@ function App() {
         </div>
       </header>
       <main>
-        <section className="intro">
-          <div className="eyebrow">YOUR ETH KEY · YOUR CKB ASSETS</div>
-          <h1>Receive and withdraw your refund</h1>
-          <p>
-            Connect your Ethereum wallet to view your CKB address, balances and
-            transactions.
-          </p>
-        </section>
         {chooser && (
           <section className="wallet-picker">
             <div className="section-heading">
@@ -460,6 +530,37 @@ function App() {
             {busy}
           </div>
         )}
+        {route === "legacy" ? (
+          <LegacyMigration
+            config={config}
+            wallet={wallet}
+            address={address}
+            chainVersion={chainVersion}
+            onConnect={() => setChooser(true)}
+            onBack={() => navigate("wallet")}
+          />
+        ) : (
+          <>
+        <section className="intro">
+          <div className="eyebrow">YOUR ETH KEY · YOUR CKB ASSETS</div>
+          <h1>Receive and withdraw your refund</h1>
+          <p>
+            Connect your Ethereum wallet to view your CKB address, balances and
+            transactions.
+          </p>
+          <p className="legacy-callout">
+            Missing CKB from an earlier Godwoken v0 withdrawal?{" "}
+            <a
+              href="/legacy"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate("legacy");
+              }}
+            >
+              Check &amp; migrate Legacy OmniLock v1 →
+            </a>
+          </p>
+        </section>
         {address && (
           <section className="card receive-card">
             <h2>Your refund receiving address</h2>
@@ -817,6 +918,8 @@ function App() {
               </button>
             )}
           </section>
+        )}
+          </>
         )}
       </main>
       <footer>

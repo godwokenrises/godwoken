@@ -29,6 +29,7 @@ export type Config = {
   scope: string;
   assets: Asset[];
   dependencies: Dependency[];
+  legacy_dependencies?: Dependency[];
   broadcast_enabled: boolean;
   fee_rate: number;
   plan_manifest: string;
@@ -61,6 +62,7 @@ export type Inventory = {
 export type WalletInventory = {
   address: string;
   omnilock_address: string;
+  destination_omnilock_address?: string;
   explorer_url: string;
   assets: Asset[];
   balances: Balance[];

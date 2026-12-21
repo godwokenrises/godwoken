@@ -1,0 +1,26 @@
+[
+  {
+    "out_point": {
+      "tx_hash": "0xaa8ab7e97ed6a268be5d7e26d63d115fa77230e51ae437fc532988dd0c3ce10a",
+      "index": "0x1"
+    },
+    "dep_type": "code",
+    "data_hash": "0x1bf147d1c95a5ad51016bd426c33f364257e685af54df26fc69ec40e3ae267d1"
+  },
+  {
+    "out_point": {
+      "tx_hash": "0xc7813f6a415144643970c2e88e0bb6ca6a8edc5dd7c1022746f628284a9936d5",
+      "index": "0x0"
+    },
+    "dep_type": "code",
+    "data_hash": "0xe1e354d6d643ad42724d40967e334984534e0367405c5ae42a9d7d63d77df419"
+  },
+  {
+    "out_point": {
+      "tx_hash": "0xe2fb199810d49a4d8beec56718ba2593b665db9d52299a0f9e6e75416d73ff5c",
+      "index": "0x3"
+    },
+    "dep_type": "code",
+    "data_hash": "0x9799bee251b975b82c45a02154ce28cec89c5853ecc14d12b7b8cccfc19e0af4"
+  }
+]

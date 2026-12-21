@@ -56,21 +56,21 @@ struct Wallet {
     rpc: Rpc,
     indexer: Rpc,
     deps: Vec<Dependency>,
+    legacy_deps: Vec<Dependency>,
     web: PathBuf,
     jobs: Arc<Semaphore>,
 }
 
 fn asset_id(hash: &str) -> Result<u32> {
-    let id = u32::from_be_bytes(hash32(hash)?[..4].try_into()?);
-    ensure!(
-        id > 1,
-        "Token identifier collision; inspect this token on Explorer"
-    );
-    Ok(id)
+    Ok(u32::from_be_bytes(hash32(hash)?[..4].try_into()?))
 }
 
 /// The catalogue supplies display labels only. Any standard sUDT may be transferred.
 pub fn assets(cells: &[Cell]) -> Result<Vec<Asset>> {
+    assets_with(cells, |t| t.hash())
+}
+
+fn assets_with(cells: &[Cell], mut type_hash: impl FnMut(&Script) -> Result<String>) -> Result<Vec<Asset>> {
     let labels: Vec<Asset> =
         serde_json::from_str(include_str!("../../claim-web/mainnet-assets.json"))?;
     let mut found = BTreeMap::new();
@@ -95,8 +95,14 @@ pub fn assets(cells: &[Cell]) -> Result<Vec<Asset>> {
         {
             continue;
         }
-        let hash = t.hash()?;
+        let hash = type_hash(t)?;
         let id = asset_id(&hash)?;
+        if id <= 1 {
+            continue;
+        }
+        if found.contains_key(&id) {
+            continue;
+        }
         let label = labels.iter().find(|a| a.type_hash == hash);
         let asset = Asset {
             asset_id: id,
@@ -105,15 +111,38 @@ pub fn assets(cells: &[Cell]) -> Result<Vec<Asset>> {
             decimals: label.and_then(|a| a.l1_decimals),
             l1_decimals: label.and_then(|a| a.l1_decimals),
         };
-        if let Some(old) = found.get(&id) {
-            ensure!(
-                old.type_hash == asset.type_hash,
-                "Token identifier collision"
-            );
-        }
         found.insert(id, asset);
     }
     Ok(found.into_values().collect())
+}
+
+fn is_spare_plain_ckb(cell: &Cell) -> Result<bool> {
+    Ok(cell.output.type_script.is_none()
+        && cell.output_data == "0x"
+        && quantity(&cell.output.capacity)? > occupied(&cell.output, &cell.output_data)?)
+}
+
+fn truncate_batch(spendable: &mut Vec<Cell>) -> Result<()> {
+    if spendable.len() <= MAX_INPUTS {
+        return Ok(());
+    }
+    let mut has_spare = false;
+    for cell in &spendable[..MAX_INPUTS] {
+        if is_spare_plain_ckb(cell)? {
+            has_spare = true;
+            break;
+        }
+    }
+    if !has_spare {
+        if let Some(pos) = spendable[MAX_INPUTS..]
+            .iter()
+            .position(|c| is_spare_plain_ckb(c).unwrap_or(false))
+        {
+            spendable.swap(MAX_INPUTS - 1, MAX_INPUTS + pos);
+        }
+    }
+    spendable.truncate(MAX_INPUTS);
+    Ok(())
 }
 
 fn balances(cells: &[Cell], assets: &[Asset]) -> Result<Vec<Value>> {
@@ -150,9 +179,20 @@ impl Wallet {
         Ok(())
     }
     fn inventory(&self, eth: &str) -> Result<Value> {
-        self.network()?;
         let eth = hx(eth_address(eth)?);
         let lock = owner(&eth)?;
+        self.inventory_for(&eth, lock)
+    }
+    fn legacy_inventory(&self, eth: &str) -> Result<Value> {
+        let eth = hx(eth_address(eth)?);
+        let lock = legacy_owner(&eth)?;
+        let mut value = self.inventory_for(&eth, lock)?;
+        let dest = address(&owner(&eth)?)?;
+        value["destination_omnilock_address"] = json!(dest);
+        Ok(value)
+    }
+    fn inventory_for(&self, eth: &str, lock: Script) -> Result<Value> {
+        self.network()?;
         let address = address(&lock)?;
         let tip = self.rpc.call("get_tip_header", json!([]))?;
         let tip_n = quantity(tip["number"].as_str().context("Missing tip")?)?;
@@ -195,13 +235,21 @@ impl Wallet {
         }
         let transferable = balances(&spendable, &catalogue)?;
         let more = spendable.len() > MAX_INPUTS;
-        spendable.truncate(MAX_INPUTS);
+        truncate_batch(&mut spendable)?;
         Ok(
             json!({"address":eth,"omnilock_address":address,"assets":catalogue,"balances":balances(&all,&catalogue)?,"transferable":transferable,"available":balances(&spendable,&catalogue)?,"cells":spendable,"other_cells":other,"more_batches":more,"confirming_cells":confirming,"confirmations_required":self.options.confirmations,"observed_block":tip_n,"explorer_url":format!("https://explorer.nervos.org/address/{address}")}),
         )
     }
     fn transactions(&self, eth: &str, cursor: Option<&str>) -> Result<Value> {
         let lock = owner(eth)?;
+        self.transactions_for(lock, cursor)
+    }
+    fn legacy_transactions(&self, eth: &str, cursor: Option<&str>) -> Result<Value> {
+        let lock = legacy_owner(eth)?;
+        self.transactions_for(lock, cursor)
+    }
+    fn transactions_for(&self, lock: Script, cursor: Option<&str>) -> Result<Value> {
+        self.network()?;
         let mut params = vec![
             json!({"script":lock,"script_type":"lock","script_search_mode":"exact","group_by_transaction":true}),
             json!("desc"),
@@ -224,9 +272,15 @@ impl Wallet {
         )
     }
     fn dependencies(&self) -> Result<Vec<Cell>> {
+        self.dependencies_for(&self.deps, &hx(c::OMNI))
+    }
+    fn legacy_dependencies(&self) -> Result<Vec<Cell>> {
+        self.dependencies_for(&self.legacy_deps, LEGACY_OMNI)
+    }
+    fn dependencies_for(&self, deps: &[Dependency], expected_lock_hash: &str) -> Result<Vec<Cell>> {
         let mut cells = Vec::new();
         let mut seen = BTreeSet::new();
-        for dep in &self.deps {
+        for dep in deps {
             ensure!(
                 dep.dep_type == "code" && seen.insert(dep.out_point.clone()),
                 "Invalid dependency"
@@ -240,7 +294,8 @@ impl Wallet {
         }
         ensure!(
             cells.iter().any(
-                |c| c.output.type_script.as_ref().and_then(|s| s.hash().ok()) == Some(hx(c::OMNI))
+                |c| c.output.type_script.as_ref().and_then(|s| s.hash().ok()).as_deref()
+                    == Some(expected_lock_hash)
             ),
             "Missing mainnet OmniLock dependency"
         );
@@ -254,12 +309,41 @@ impl Wallet {
         Ok(cells)
     }
     fn prepare(&self, request: &BuildRequest) -> Result<Quote> {
+        let deps = self.dependencies()?;
+        self.prepare_with(request, owner(&request.address)?, &self.deps, &deps)
+    }
+    fn prepare_legacy(&self, request: &BuildRequest) -> Result<Quote> {
+        let expected_dest = owner(&request.address)?;
+        let actual_dest = parse_address(&request.destination)?;
+        ensure!(
+            actual_dest == expected_dest,
+            "Legacy migration only allows withdrawing to your own standard OmniLock v2 address ({})",
+            address(&expected_dest)?
+        );
+        ensure!(
+            request.amounts.is_none(),
+            "Legacy migration transfers the full batch; partial amounts are not supported"
+        );
+        let deps = self.legacy_dependencies()?;
+        self.prepare_with(
+            request,
+            legacy_owner(&request.address)?,
+            &self.legacy_deps,
+            &deps,
+        )
+    }
+    fn prepare_with(
+        &self,
+        request: &BuildRequest,
+        lock: Script,
+        dep_configs: &[Dependency],
+        deps: &[Cell],
+    ) -> Result<Quote> {
         self.network()?;
         ensure!(
             !request.inputs.is_empty() && request.inputs.len() <= MAX_INPUTS,
             "Select between 1 and 64 cells"
         );
-        let deps = self.dependencies()?;
         let mut history = History::new(&self.rpc, self.options.confirmations)?;
         let mut cells = Vec::new();
         for point in &request.inputs {
@@ -272,11 +356,12 @@ impl Wallet {
             cells.push(live);
         }
         let catalogue = assets(&cells)?;
-        let quote = construct(
+        let quote = construct_with_lock(
+            lock,
             request,
             cells,
             &catalogue,
-            &self.deps,
+            dep_configs,
             self.options.fee_rate,
         )?;
         ensure!(
@@ -286,17 +371,21 @@ impl Wallet {
         withdraw::verify_script_dependencies(
             &quote.input_cells,
             &quote.transaction.outputs,
-            &deps,
+            deps,
         )?;
         history.recheck()?;
         Ok(quote)
     }
-    fn validate_submission(&self, request: &Submit) -> Result<(Quote, Transaction, u64)> {
+    fn validate_submission(&self, request: &Submit, legacy: bool) -> Result<(Quote, Transaction, u64)> {
         ensure!(
             self.options.enable_broadcast,
             "Transaction submission is disabled"
         );
-        let quote = self.prepare(&request.request)?;
+        let quote = if legacy {
+            self.prepare_legacy(&request.request)?
+        } else {
+            self.prepare(&request.request)?
+        };
         ensure!(
             quote.transaction_hash == request.transaction_hash
                 && quote.signing_message == request.signing_message,
@@ -315,8 +404,8 @@ impl Wallet {
         }
         Ok((quote, tx, cycles))
     }
-    fn submit(&self, request: Submit) -> Result<Value> {
-        let (quote, tx, cycles) = match self.validate_submission(&request) {
+    fn submit(&self, request: Submit, legacy: bool) -> Result<Value> {
+        let (quote, tx, cycles) = match self.validate_submission(&request, legacy) {
             Ok(validated) => validated,
             Err(e) => return Ok(json!({"error":e.to_string(),"broadcast_attempted":false})),
         };
@@ -331,13 +420,19 @@ impl Wallet {
         let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
         let result = match (method, path) {
             (&Method::GET, "/api/wallet/config") => {
-                json!({"network":"CKB mainnet","scope":"OmniLock wallet","assets":assets(&[])?,"dependencies":self.deps,"broadcast_enabled":self.options.enable_broadcast,"fee_rate":self.options.fee_rate,"max_fee_shannons":MAX_FEE.to_string()})
+                json!({"network":"CKB mainnet","scope":"OmniLock wallet","assets":assets(&[])?,"dependencies":self.deps,"legacy_dependencies":self.legacy_deps,"broadcast_enabled":self.options.enable_broadcast,"fee_rate":self.options.fee_rate,"max_fee_shannons":MAX_FEE.to_string()})
             }
             (&Method::GET, p) if p.starts_with("/api/wallet/account/") => {
                 self.inventory(&p[20..])?
             }
             (&Method::GET, p) if p.starts_with("/api/wallet/transactions/") => {
                 self.transactions(&p[25..], query.strip_prefix("cursor="))?
+            }
+            (&Method::GET, p) if p.starts_with("/api/wallet/legacy/account/") => {
+                self.legacy_inventory(&p[27..])?
+            }
+            (&Method::GET, p) if p.starts_with("/api/wallet/legacy/transactions/") => {
+                self.legacy_transactions(&p[32..], query.strip_prefix("cursor="))?
             }
             (&Method::GET, p) if p.starts_with("/api/wallet/transaction/") => {
                 let hash = hx(hash32(&p[24..])?);
@@ -347,9 +442,17 @@ impl Wallet {
             (&Method::POST, "/api/wallet/prepare") => {
                 serde_json::to_value(self.prepare(&serde_json::from_slice(body)?)?)?
             }
-            (&Method::POST, "/api/wallet/submit") => self.submit(serde_json::from_slice(body)?)?,
+            (&Method::POST, "/api/wallet/submit") => {
+                self.submit(serde_json::from_slice(body)?, false)?
+            }
+            (&Method::POST, "/api/wallet/legacy/prepare") => {
+                serde_json::to_value(self.prepare_legacy(&serde_json::from_slice(body)?)?)?
+            }
+            (&Method::POST, "/api/wallet/legacy/submit") => {
+                self.submit(serde_json::from_slice(body)?, true)?
+            }
             (&Method::GET, p) if !p.starts_with("/api/") => {
-                let relative = if p == "/" {
+                let relative = if p == "/" || p == "/legacy" || p == "/legacy/" {
                     "index.html"
                 } else {
                     p.trim_start_matches('/')
@@ -450,6 +553,9 @@ pub fn run(options: Options) -> Result<()> {
     } else {
         serde_json::from_str(include_str!("../../claim-web/mainnet-dependencies.json"))?
     };
+    let legacy_deps: Vec<Dependency> = serde_json::from_str(include_str!(
+        "../../claim-web/mainnet-legacy-dependencies.json"
+    ))?;
     ensure!(
         !deps.is_empty() && deps.len() <= 8,
         "Use 1-8 code dependencies"
@@ -463,6 +569,7 @@ pub fn run(options: Options) -> Result<()> {
         rpc: Rpc::new(&options.ckb_rpc)?,
         indexer: Rpc::new(options.indexer_rpc.as_deref().unwrap_or(&options.ckb_rpc))?,
         deps,
+        legacy_deps,
         web,
         jobs: Arc::new(Semaphore::new(4)),
         options,
@@ -479,4 +586,109 @@ pub fn run(options: Options) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(&app.options.listen).await?;
         tokio::select! { result=server::serve(listener,router)=>result, result=tokio::signal::ctrl_c()=>{result?;Ok(())} }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_owner_matches_mainnet_address() {
+        let lock = legacy_owner("0x0789803c0c3aea48414dde30d25437e537dc1b2a").unwrap();
+        assert_eq!(lock.code_hash, LEGACY_OMNI);
+        assert_eq!(lock.hash_type, "type");
+        assert_eq!(
+            address(&lock).unwrap(),
+            "ckb1qz0n46hjl3pe2jwtepcvv5ehf9p6l94qvk9addgmarvfsvvrum6j7qgpq7ycq0qv8t4yss2dmccdy4phu5macxe2qqf85tx4"
+        );
+    }
+
+    fn make_sudt_cell(index: u32, args_byte: u8, capacity: u64) -> Cell {
+        let lock = legacy_owner("0x0789803c0c3aea48414dde30d25437e537dc1b2a").unwrap();
+        Cell {
+            out_point: OutPoint {
+                tx_hash: format!("0x{:064x}", index + 1),
+                index: "0x0".into(),
+            },
+            output: CellOutput {
+                capacity: format!("0x{capacity:x}"),
+                lock,
+                type_script: Some(Script {
+                    code_hash: SUDT.into(),
+                    hash_type: "type".into(),
+                    args: hx([args_byte; 32]),
+                }),
+            },
+            output_data: hx([1u8; 16]),
+            block_number: "0x1".into(),
+            tx_index: "0x0".into(),
+        }
+    }
+
+    fn make_plain_cell(index: u32, capacity: u64) -> Cell {
+        let lock = legacy_owner("0x0789803c0c3aea48414dde30d25437e537dc1b2a").unwrap();
+        Cell {
+            out_point: OutPoint {
+                tx_hash: format!("0x{:064x}", index + 1000),
+                index: "0x0".into(),
+            },
+            output: CellOutput {
+                capacity: format!("0x{capacity:x}"),
+                lock,
+                type_script: None,
+            },
+            output_data: "0x".into(),
+            block_number: "0x1".into(),
+            tx_index: "0x0".into(),
+        }
+    }
+
+    #[test]
+    fn assets_skips_reserved_and_colliding_sudt_ids() {
+        let c_zero = make_sudt_cell(0, 0x00, 144 * 100_000_000);
+        let c_one = make_sudt_cell(1, 0x01, 144 * 100_000_000);
+        let c_first = make_sudt_cell(2, 0x02, 144 * 100_000_000);
+        let c_collide = make_sudt_cell(3, 0x03, 144 * 100_000_000);
+        let cells = vec![c_zero, c_one, c_first, c_collide];
+
+        let hash_for = |t: &Script| -> Result<String> {
+            let b = bytes(&t.args)?[0];
+            Ok(match b {
+                0x00 => "0x0000000011111111111111111111111111111111111111111111111111111111".into(),
+                0x01 => "0x0000000122222222222222222222222222222222222222222222222222222222".into(),
+                0x02 => "0x12345678aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                _ => "0x12345678bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            })
+        };
+
+        let catalogue = assets_with(&cells, hash_for).unwrap();
+        // Native CKB (id=1) + c_first (0x12345678). c_zero (id=0), c_one (id=1), and c_collide are skipped.
+        assert_eq!(catalogue.len(), 2);
+        assert!(catalogue.iter().any(|a| a.asset_id == 1));
+        assert!(catalogue.iter().any(|a| {
+            a.asset_id == 0x12345678
+                && a.type_hash
+                    == "0x12345678aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }));
+        // Because c_zero, c_one, and c_collide are absent from catalogue, supported() routes them to other_cells.
+        assert!(!supported(&cells[0], &catalogue).unwrap());
+        assert!(!supported(&cells[1], &catalogue).unwrap());
+        assert!(!supported(&cells[3], &catalogue).unwrap());
+    }
+
+    #[test]
+    fn truncate_batch_includes_spare_plain_ckb_cell() {
+        let mut spendable: Vec<Cell> = (0..MAX_INPUTS)
+            .map(|i| make_sudt_cell(i as u32, i as u8, 144 * 100_000_000))
+            .collect();
+        // Exact minimum plain CKB cell (63 CKB) is not spare; 100 CKB plain cell is spare.
+        spendable.push(make_plain_cell(100, 63 * 100_000_000));
+        let spare = make_plain_cell(101, 100 * 100_000_000);
+        let spare_out_point = spare.out_point.clone();
+        spendable.push(spare);
+
+        truncate_batch(&mut spendable).unwrap();
+        assert_eq!(spendable.len(), MAX_INPUTS);
+        assert!(spendable.iter().any(|c| c.out_point == spare_out_point));
+    }
 }

@@ -20,6 +20,7 @@ use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const GENESIS: &str = "0x92b197aa1fba0f63633922c61c92375c9c074a93e85963554f5499fe1450d0e5";
+pub const LEGACY_OMNI: &str = "0x9f3aeaf2fc439549cbc870c653374943af96a0658bd6b51be8d8983183e6f52f";
 pub const SUDT: &str = "0x5e7a36a77e68eecc013dfa2fe6a23f3b6c344b04005808694ae6dd45eea4cfd5";
 pub const MAX_INPUTS: usize = 64;
 pub const MAX_CYCLES: u64 = 70_000_000;
@@ -68,6 +69,14 @@ pub fn owner(address: &str) -> Result<Script> {
     let address = eth_address(address)?;
     Ok(Script {
         code_hash: hx(c::OMNI),
+        hash_type: "type".into(),
+        args: hx([&[1], address.as_slice(), &[0]].concat()),
+    })
+}
+pub fn legacy_owner(address: &str) -> Result<Script> {
+    let address = eth_address(address)?;
+    Ok(Script {
+        code_hash: LEGACY_OMNI.into(),
         hash_type: "type".into(),
         args: hx([&[1], address.as_slice(), &[0]].concat()),
     })
@@ -224,12 +233,21 @@ pub fn construct(
     deps: &[Dependency],
     fee_rate: u64,
 ) -> Result<Quote> {
+    construct_with_lock(owner(&request.address)?, request, inputs, assets, deps, fee_rate)
+}
+pub fn construct_with_lock(
+    lock: Script,
+    request: &BuildRequest,
+    inputs: Vec<Cell>,
+    assets: &[Asset],
+    deps: &[Dependency],
+    fee_rate: u64,
+) -> Result<Quote> {
     ensure!((1..=100_000).contains(&fee_rate), "Invalid fee rate");
     ensure!(
         !inputs.is_empty() && inputs.len() <= MAX_INPUTS && inputs.len() == request.inputs.len(),
         "Select between 1 and 64 cells"
     );
-    let lock = owner(&request.address)?;
     let destination = parse_address(&request.destination)?;
     ensure!(
         destination != lock,

@@ -83,6 +83,42 @@ header {
   letter-spacing: 0;
   color: #697585;
 }
+.header-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.header-nav a {
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #596574;
+}
+.header-nav a:hover {
+  background: #f3f6fc;
+  color: #202c39;
+}
+.header-nav a.active {
+  background: #eef3fe;
+  color: #315ee8;
+}
+.legacy-callout {
+  margin-top: 12px;
+  font-size: 13px;
+  color: #596574;
+}
+.legacy-callout a {
+  color: #315ee8;
+  font-weight: 550;
+  text-decoration: underline;
+}
+.migration-address-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 18px;
+  margin-bottom: 12px;
+}
 .header-right {
   display: flex;
   align-items: center;
@@ -309,6 +345,9 @@ textarea:disabled {
   color: #8995a4;
   line-height: 1.6;
 }
+.receive-card .field-help {
+  margin: 6px 0 8px;
+}
 .transfer-facts {
   margin: 0 28px 21px;
   padding: 18px 0;
@@ -516,6 +555,8 @@ td small {
   display: block;
   color: #99a3b0;
   font-size: 8px;
+}
+.asset-icon ~ small {
   margin-left: 33px;
 }
 .asset-icon {
@@ -656,7 +697,16 @@ summary {
 }
 @media (max-width: 850px) {
   header {
-    padding: 0 24px;
+    height: auto;
+    min-height: 74px;
+    flex-wrap: wrap;
+    gap: 12px 16px;
+    padding: 14px 24px;
+  }
+  .header-nav {
+    order: 3;
+    width: 100%;
+    flex-wrap: wrap;
   }
   .header-right {
     gap: 12px;
@@ -694,8 +744,14 @@ summary {
 }
 @media (max-width: 500px) {
   header {
-    height: 74px;
-    padding: 0 17px;
+    height: auto;
+    min-height: 68px;
+    padding: 12px 17px;
+    gap: 10px 12px;
+  }
+  .header-nav a {
+    padding: 6px 10px;
+    font-size: 12px;
   }
   .brand {
     gap: 8px;
